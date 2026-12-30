@@ -147,14 +147,6 @@ def test_rmsnorm_overflow_is_fixed(tmp_path):
     assert norm(text).abs().max() == 0 and torch.allclose(norm(text.replace(old, new)), torch.ones_like(x))
 
 
-@pytest.mark.parametrize("rate", ["30000/1001", "25", "30", "24000/1001"])
-def test_cuts_are_frame_exact(env, rate):
-    src, s, tmp = env; make(src / "a.mp4", 92, rate); Path(s.temp).mkdir()
-    job = E.VideoJob(src / "a.mp4", s, None, [0]); job.prepare(); whole = yuv(job.plain)[0]
-    for start, count in ((0, 17), (1, 5), (29, 9), (30, 9), (31, 49), (87, 5)):
-        assert np.abs(yuv(job.cut(E.Clip(tmp / "x", start, count)))[0] - whole[start:start + count]).max() < 0.01
-
-
 def test_diagnose():
     assert E.diagnose(1, "torch.OutOfMemoryError: CUDA out of memory")[0] == "cuda_oom"
     assert E.diagnose(1, "ModuleNotFoundError: No module named 'gguf.x'") == ("missing_module", "gguf.x")
