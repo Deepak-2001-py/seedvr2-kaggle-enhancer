@@ -59,7 +59,6 @@ class Settings:
     drive_folder_id: str = ""
     run_full: bool = False
     skip_test: bool = False            # go straight to the full video
-    upscale_only: bool = False         # leave out videos that already have the target size
     target_short_side: int = 1080      # larger sources keep their own size
     skip_larger: bool = True           # leave out videos that already have the target size or more
     session_hours: float = 11.0        # stop cleanly before Kaggle's 12 h limit
@@ -1029,10 +1028,6 @@ def batch(videos, s, monitor, gpus, summary, write) -> None:
                 row.update(status="done", output=job.finished.name, note="finished in an earlier run")
                 continue
             job.prepare()
-            if s.upscale_only and job.short >= s.target_short_side:
-                row.update(status="skipped", note=f"already {job.width}x{job.height}")
-                Log.say("  Skipped,", row["note"])
-                continue
             test = job.test()
             if test.get("skipped"):
                 Log.say(f"  Going straight to the full video at {test['resolution']}p")

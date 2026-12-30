@@ -17,7 +17,8 @@ Uses the official Kaggle MCP server in `.mcp.json`. Sign in once with `/mcp`.
 If the MCP sign-in fails, use the browser: in the notebook's editor, File > Import Notebook > Link with the raw GitHub address of the
 commit, check that the accelerator is still GPU T4 x2, then Save Version. Kaggle can only import from a public repo.
 1. Check the weekly GPU quota with `get_accelerator_quota`. Stop and tell the user if it is too low.
-2. Build with `python build_notebook.py` (test) or `python build_notebook.py --full`. Full mode only after a test was reviewed.
+2. Build with `python build_notebook.py` (test) or `python build_notebook.py --full`. Full mode only after a test was reviewed,
+   unless the user asks for `--direct`, which skips the test.
 3. `save_notebook` with the notebook JSON as `text`, `kernelExecutionType` SaveAndRunAll, `machineShape` NvidiaTeslaT4, GPU and
    internet on, private. After the first run, add the notebook's own slug to `kernelDataSourcesSetter` to resume and reuse checkpoints.
 4. Poll `get_notebook_session_status`. A run counts as good only if `run_summary.json` says so, not because Kaggle says COMPLETE.

@@ -185,7 +185,7 @@ def test_large_videos_are_skipped(env):
 
 
 def test_direct_run_skips_test_and_large_videos(env):
-    src, s, tmp = env; make(src / "big.mp4", 10, size="640x360"); make(src / "small.mp4", 60); s.skip_test = s.upscale_only = True
+    src, s, tmp = env; make(src / "big.mp4", 10, size="640x360"); make(src / "small.mp4", 60); s.skip_test = s.skip_larger = True
     v, r = go(s); assert r["status"] == "done" and v["big.mp4"]["status"] == "skipped" and v["small.mp4"]["report"]["frames"] == 60
     assert v["small.mp4"]["report"]["audio"] == "bit-identical" and not (Path(s.work) / "enhanced/tests").exists() and len(calls(tmp)) == 4
 
