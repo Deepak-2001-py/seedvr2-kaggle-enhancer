@@ -1,0 +1,2 @@
+#!/bin/sh
+for i in $(seq 0 $((${FAKE_GPUS:-2} - 1))); do echo "$i, Tesla T4, 15360, 300, ${FAKE_FREE:-14800}, 50, 60"; done
