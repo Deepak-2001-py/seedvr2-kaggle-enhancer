@@ -29,17 +29,18 @@ class Trial:
     batch: int = 5
     blocks: int = 16
     tile: int = 512
+    lap: int = 64
+    scaled: bool = True     # matrix products in range-safe float16
     model: str = Q4
     alone: bool = False
 
 
-REFERENCE = "all_bf16"  # what SeedVR2 uses on newer GPUs, only emulated and slow on a T4
-TRIALS = [Trial(REFERENCE, "bfloat16", "bfloat16"),
-          Trial("dit32", "float16", "float32"),
-          Trial("dit16", "float16", "float16"),
-          Trial("dit32_batch17", "float16", "float32", frames=33, batch=17),
-          Trial("dit16_batch17", "float16", "float16", frames=33, batch=17),
-          Trial("dit32_batch17_tile768", "float16", "float32", frames=33, batch=17, tile=768)]
+REFERENCE = "exact"  # transformer entirely in float32
+TRIALS = [Trial(REFERENCE, "float16", "float32", frames=17, batch=17, lap=128, scaled=False),
+          Trial("fast", "float16", "float32", frames=17, batch=17, lap=128),
+          Trial("fast_tile768", "float16", "float32", frames=33, batch=17, tile=768),
+          Trial("fast_tile1024", "float16", "float32", frames=33, batch=17, tile=1024),
+          Trial("fast_batch33", "float16", "float32", frames=33, batch=33, tile=768)]
 
 
 def gray(path: Path, index: int, width: int, height: int):
@@ -58,12 +59,12 @@ def psnr(a, b) -> float:
 def scores(plain: Path, out: Path, start: int, index: int, width: int, height: int) -> dict:
     """Compare with the source at the source's own size. A frame offset other than 0 is a bug."""
     b = gray(out, index, width, height)
-    by_offset = {k: psnr(gray(plain, start + index + k, width, height), b) for k in (-2, -1, 0, 1, 2)}
+    by_offset = {k: psnr(gray(plain, start + index + k, width, height), b) for k in range(-5, 6)}
     return {"psnr_vs_source": by_offset[0], "frame_offset": max(by_offset, key=by_offset.get), "by_offset": by_offset}
 
 
 def against_reference(folder: Path, rows: list[dict]) -> None:
-    """How close each trial is to the bfloat16 picture, in the same frame."""
+    """How close each trial is to the reference picture, in the same frame."""
     import cv2
     ref = cv2.imread(str(folder / f"{REFERENCE}.png"))
     for row in rows:
@@ -117,8 +118,8 @@ def main(s: E.Settings, video: str, position: float = 0.25, resolution: int = 10
             def trial(t: Trial, gpu: int) -> None:
                 clip = E.Clip(job.local / f"{t.name}.mp4", start, t.frames, label=t.name)
                 own = copy.copy(job)  # attempt() reads the precision from the job's state
-                own.state = {"dtype": t.vae, "dit_dtype": t.dit}
-                level = E.Level(t.batch, 0 if t.frames <= t.batch else 1, t.blocks, t.blocks == 36, t.tile, 0)
+                own.state = {"dtype": t.vae, "dit_dtype": t.dit, "scaled": "1" if t.scaled else "0"}
+                level = E.Level(t.batch, 0 if t.frames <= t.batch else 1, t.blocks, t.blocks == 36, t.tile, 0, t.lap)
                 cmd = own.command(clip, resolution, level, 0, clip.path)
                 cmd[cmd.index("--dit_model") + 1] = t.model
                 monitor.peak[gpu] = 0.0

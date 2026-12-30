@@ -147,6 +147,22 @@ def test_rmsnorm_overflow_is_fixed(tmp_path):
     assert norm(text).abs().max() == 0 and torch.allclose(norm(text.replace(old, new)), torch.ones_like(x))
 
 
+def test_scaled_fp16_is_as_exact_as_float32():
+    torch = pytest.importorskip("torch"); F = torch.nn.functional
+    text = next(new for _, _, new in E.PATCHES if "def scaled_linear" in new)
+    ns = {"torch": torch}; exec(text[text.index("def scaled_linear"):text.index("def match_dit")], ns)
+    torch.manual_seed(0); w, b = torch.randn(64, 256) * 0.3, torch.randn(64)
+    x = torch.randn(2, 40, 256) * torch.logspace(-3, 6, 40)[None, :, None]; x[..., 7] *= 30  # tokens of very different size
+    want, got = F.linear(x, w, b), ns["scaled_linear"](x, w.half(), b)
+    assert not torch.isfinite(F.linear(x.half(), w.half())).all(), "plain float16 must overflow here"
+    assert ((got - want).norm(dim=-1) / want.norm(dim=-1)).max() < 2e-3
+    q, k, v = torch.randn(3, 1, 8, 50, 32); v = v * 1e6
+    att = lambda q, k, v: F.scaled_dot_product_attention(q, k, v); want = att(q, k, v)
+    assert (ns["scaled_attention"](att, q, k, v) - want).norm() / want.norm() < 2e-3
+    big = q * 1e6  # not representable in float16, so the float32 fallback must be used
+    assert torch.equal(ns["scaled_attention"](att, big, big, v), att(big, big, v))
+
+
 def test_diagnose():
     assert E.diagnose(1, "torch.OutOfMemoryError: CUDA out of memory")[0] == "cuda_oom"
     assert E.diagnose(1, "ModuleNotFoundError: No module named 'gguf.x'") == ("missing_module", "gguf.x")
@@ -154,13 +170,12 @@ def test_diagnose():
 
 
 def test_quality_check(env, monkeypatch):
-    src, s, tmp = env; make(src / "a.mp4", 60, size="640x360"); monkeypatch.setenv("FAKE_BAD_FP16", "1")
+    src, s, tmp = env; make(src / "a.mp4", 60, size="640x360")
     monkeypatch.setattr(E, "retry", lambda what, fn, **k: None)
     r = Q.main(s, "a.mp4", resolution=720); assert r["status"] == "done", r
     rows = {x["name"]: x for x in r["trials"]}; assert len(rows) == len(Q.TRIALS) and all(x["exit"] == 0 for x in rows.values())
-    good, bad = rows["all_bf16"], rows["dit32"]  # the fake breaks every float16 VAE
-    assert good["psnr_vs_source"] > 35 > 25 > bad["psnr_vs_source"] and good["frame_offset"] == 0
-    assert good["psnr_vs_reference"] > 60 > 25 > bad["psnr_vs_reference"]
+    good = rows["exact"]
+    assert good["psnr_vs_source"] > 35 and good["frame_offset"] == 0 and rows["fast"]["psnr_vs_reference"] > 60
     assert (Path(s.work) / "quality/sheet.png").exists()
 
 

@@ -87,6 +87,7 @@ class Level:
     swap_io: bool
     tile: int
     min_free_gb: float
+    lap: int = 64
 
 
 LEVELS = [Level(9, 2, 0, False, 1024, 22.0),
@@ -222,7 +223,8 @@ def sha256(path: Path) -> str:
 
 # T4 has no native bfloat16, and SeedVR2's transformer overflows in float16: every 7B model, even the
 # unquantized one, then loses texture and shows seams. So on such GPUs the transformer runs in
-# float32 and only the VAE, which takes most of the time, runs in float16.
+# float32 and the VAE in float16. T4 multiplies matrices about 5 times faster in float16, so those
+# steps scale each token to a safe size, multiply in float16 and scale back in float32.
 # Each entry is (file, text that must occur exactly once, replacement).
 PATCHES = [
     ("src/optimization/compatibility.py",
@@ -235,6 +237,25 @@ if os.environ.get("SEEDVR2_DTYPE"):
     COMPUTE_DTYPE = getattr(torch, os.environ["SEEDVR2_DTYPE"])
 if os.environ.get("SEEDVR2_DIT_DTYPE"):
     DIT_DTYPE = getattr(torch, os.environ["SEEDVR2_DIT_DTYPE"])
+
+
+SCALED_FP16 = (DIT_DTYPE, COMPUTE_DTYPE) == (torch.float32, torch.float16) and os.environ.get("SEEDVR2_SCALED") != "0"
+
+
+def scaled_linear(x, weight, bias):
+    \"\"\"weight @ x is linear in x, so dividing every token by its size and multiplying it back changes nothing.\"\"\"
+    size = x.square().mean(-1, keepdim=True).sqrt().clamp_min(1e-12)
+    out = torch.nn.functional.linear((x / size).to(weight.dtype), weight).to(x.dtype).mul_(size)
+    return out if bias is None else out.add_(bias)
+
+
+def scaled_attention(attend, q, k, v, *args, **kwargs):
+    \"\"\"Attention is linear in v, and q and k are already normalized. Falls back to float32 if anything overflows.\"\"\"
+    size = v.abs().amax().clamp_min(1e-12) / 64
+    out = attend(q.half(), k.half(), (v / size).half(), *args, **kwargs)
+    if not torch.isfinite(out).all():
+        return attend(q, k, v, *args, **kwargs)
+    return out.to(v.dtype).mul_(size)
 
 
 def match_dit_precision(model, dtype):
@@ -274,6 +295,35 @@ def match_dit_precision(model, dtype):
      """            compute_dtype = getattr(runner, '_compute_dtype', torch.bfloat16)            
 """,
      """            from ..optimization.compatibility import DIT_DTYPE as compute_dtype
+"""),
+    ("src/optimization/gguf_ops.py",
+     """    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        # Get precision-optimized weight
+        weight = self.get_dequantized_weight_for_compute(input)
+        
+        # Validate weight shape after dequantization
+        expected_shape = (self.out_features, self.in_features)
+""",
+     """    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        from .compatibility import SCALED_FP16, scaled_linear
+        if SCALED_FP16 and input.dtype == torch.float32:
+            return scaled_linear(input, self.dequantize_weight(input.device, torch.float16), self.bias)
+        # Get precision-optimized weight
+        weight = self.get_dequantized_weight_for_compute(input)
+        
+        # Validate weight shape after dequantization
+        expected_shape = (self.out_features, self.in_features)
+"""),
+    ("src/models/dit_7b/attention.py",
+     """            # PyTorch SDPA
+            return pytorch_varlen_attention(
+""",
+     """            # PyTorch SDPA
+            from ...optimization.compatibility import SCALED_FP16, scaled_attention
+            if SCALED_FP16 and q.dtype == torch.float32:
+                return scaled_attention(pytorch_varlen_attention, q, k, v, cu_seqlens_q, cu_seqlens_k,
+                                        max_seqlen_q, max_seqlen_k, **kwargs)
+            return pytorch_varlen_attention(
 """),
     ("src/models/dit_7b/normalization.py",
      """        variance = input.pow(2).mean(dim=dims, keepdim=True)
@@ -554,7 +604,7 @@ class VideoJob:
 
     # -- one clip on one GPU --------------------------------------------------------
     def command(self, clip: Clip, resolution: int, lv: Level, chunk: int, out: Path) -> list[str]:
-        tile, lap = str(lv.tile), str(128 if lv.tile >= 512 else 64)
+        tile, lap = str(lv.tile), str(lv.lap)
         cmd = [sys.executable, "inference_cli.py", str(self.plain), "--output", str(out), "--output_format", "mp4",
                "--video_backend", "ffmpeg", "--model_dir", self.s.models, "--dit_model", DIT,
                "--resolution", str(resolution), "--skip_first_frames", str(clip.start), "--load_cap", str(clip.count),
@@ -571,7 +621,7 @@ class VideoJob:
     def attempt(self, cmd: list[str], gpu: int, label: str, limit: float) -> tuple[int, str]:
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
                    PYTHONUNBUFFERED="1", SEEDVR2_DTYPE=self.state.get("dtype", ""),
-                   SEEDVR2_DIT_DTYPE=self.state.get("dit_dtype", ""))
+                   SEEDVR2_DIT_DTYPE=self.state.get("dit_dtype", ""), SEEDVR2_SCALED=self.state.get("scaled", ""))
         # If system RAM runs out, Linux should stop this process and not the notebook.
         cmd = ["sh", "-c", 'echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"', "sh", *cmd]
         began, tail, killed = time.time(), [], []
