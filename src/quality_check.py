@@ -58,7 +58,7 @@ def psnr(a, b) -> float:
 def scores(plain: Path, out: Path, start: int, index: int, width: int, height: int) -> dict:
     """Compare with the source at the source's own size. A frame offset other than 0 is a bug."""
     b = gray(out, index, width, height)
-    by_offset = {k: psnr(gray(plain, start + index + k, width, height), b) for k in (-2, -1, 0, 1, 2)}
+    by_offset = {k: psnr(gray(plain, start + index + k, width, height), b) for k in range(-5, 6)}
     return {"psnr_vs_source": by_offset[0], "frame_offset": max(by_offset, key=by_offset.get), "by_offset": by_offset}
 
 

@@ -18,12 +18,12 @@ if once:
     else: print("RuntimeError: CUDA error: unspecified launch failure"); sys.exit(1)
 if a.vae_decode_tile_size > int(os.environ.get("FAKE_MAX_TILE", 9999)) or a.resolution > int(os.environ.get("FAKE_MAX_RES", 9999)):
     print("Error during processing: CUDA out of memory. Tried to allocate 2.00 GiB"); sys.exit(1)
-if (a.chunk_size or a.load_cap) > int(os.environ.get("FAKE_MAX_CHUNK", 9999)): os.kill(os.getpid(), 9)
-if a.skip_first_frames >= int(os.environ.get("FAKE_CRASH_AT", 10**9)): print("boom"); sys.exit(1)
-cap = cv2.VideoCapture(a.input); fps = cap.get(cv2.CAP_PROP_FPS)
-if a.skip_first_frames: cap.set(cv2.CAP_PROP_POS_FRAMES, a.skip_first_frames)
+if (a.chunk_size or int(cv2.VideoCapture(a.input).get(cv2.CAP_PROP_FRAME_COUNT))) > int(os.environ.get("FAKE_MAX_CHUNK", 9999)): os.kill(os.getpid(), 9)
+if int(os.path.basename(a.input).split("_")[1]) >= int(os.environ.get("FAKE_CRASH_AT", 10**9)): print("boom"); sys.exit(1)
+assert not a.skip_first_frames, "seeking in OpenCV is not exact"
+cap = cv2.VideoCapture(a.input); fps = cap.get(cv2.CAP_PROP_FPS); frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 w = None
-for _ in range(a.load_cap):
+for _ in range(frames):
     ok, fr = cap.read()
     if not ok: break
     h, wd = fr.shape[:2]; s = a.resolution / min(h, wd); W, H = round(wd*s)//2*2, round(h*s)//2*2

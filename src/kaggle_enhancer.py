@@ -553,11 +553,25 @@ class VideoJob:
         return max(17, min(97, int(2.4e9 * min(1.0, share / 11) / (pixels * 24))))
 
     # -- one clip on one GPU --------------------------------------------------------
+    def cut(self, clip: Clip) -> Path:
+        """Give SeedVR2 a file with exactly this clip's frames.
+
+        Its own --skip_first_frames relies on OpenCV seeking, which landed two frames early on Kaggle.
+        """
+        part = self.local / f"cut_{clip.start}_{clip.count}.mp4"
+        if readable_frames(part) != clip.count:
+            seek = ["-ss", f"{(clip.start - 0.5) / float(self.fps):.6f}"] if clip.start else []
+            run(["ffmpeg", "-y", "-v", "error", *seek, "-i", self.plain, "-frames:v", clip.count, "-an", "-c:v", "libx264",
+                 "-preset", "ultrafast", "-qp", "0", "-bf", "0", "-pix_fmt", "yuv420p", part])
+            if count_frames(part) != clip.count:
+                raise EnhancerError(f"Could not cut {clip.label} exactly")
+        return part
+
     def command(self, clip: Clip, resolution: int, lv: Level, chunk: int, out: Path) -> list[str]:
         tile, lap = str(lv.tile), str(128 if lv.tile >= 512 else 64)
-        cmd = [sys.executable, "inference_cli.py", str(self.plain), "--output", str(out), "--output_format", "mp4",
+        cmd = [sys.executable, "inference_cli.py", str(self.cut(clip)), "--output", str(out), "--output_format", "mp4",
                "--video_backend", "ffmpeg", "--model_dir", self.s.models, "--dit_model", DIT,
-               "--resolution", str(resolution), "--skip_first_frames", str(clip.start), "--load_cap", str(clip.count),
+               "--resolution", str(resolution),
                "--batch_size", str(lv.batch), "--temporal_overlap", str(lv.overlap), "--uniform_batch_size",
                "--seed", str(self.s.seed), "--color_correction", "lab",
                "--dit_offload_device", "cpu", "--vae_offload_device", "cpu", "--tensor_offload_device", "cpu",
@@ -715,6 +729,7 @@ class VideoJob:
                     part = clip.path.with_name(clip.path.name + ".part")
                     shutil.move(local, part)
                     os.replace(part, clip.path)
+                    (self.local / f"cut_{clip.start}_{clip.count}.mp4").unlink(missing_ok=True)
                     with self.lock:
                         timing.append((gpu, clip.count, seconds))
                         self.save(rate=seconds / clip.count)
