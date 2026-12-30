@@ -42,6 +42,7 @@ a safe size. That gives the same picture about three times faster than plain flo
 Anything else is logged and stops that video only. Its finished segments are kept.
 
 ## Limits
+- Videos that are already 1080p or larger are skipped. Set `SKIP_LARGER = False` to enhance them at their own size.
 - Variable-frame-rate videos are written at their average rate. Length and audio sync are kept.
 - HDR videos are skipped, because SeedVR2 works in 8-bit SDR.
 

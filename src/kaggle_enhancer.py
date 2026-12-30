@@ -58,7 +58,10 @@ class Paused(EnhancerError):
 class Settings:
     drive_folder_id: str = ""
     run_full: bool = False
+    skip_test: bool = False            # go straight to the full video
+    upscale_only: bool = False         # leave out videos that already have the target size
     target_short_side: int = 1080      # larger sources keep their own size
+    skip_larger: bool = True           # leave out videos that already have the target size or more
     session_hours: float = 11.0        # stop cleanly before Kaggle's 12 h limit
     max_gpu_hours_per_video: float = 24.0
     test_frames: int = 17
@@ -812,8 +815,14 @@ class VideoJob:
     # -- step 1: short test ---------------------------------------------------------
     def test(self) -> dict:
         saved = self.state.get("test")
-        if saved and (self.out_dir / "tests" / saved["comparison"]).exists():
+        if saved and (saved.get("skipped") and self.s.skip_test
+                      or (self.out_dir / "tests" / saved.get("comparison", "-")).exists()):
             return saved
+        if self.s.skip_test:
+            resolution = max(self.s.target_short_side, self.short)
+            plan = {"resolution": resolution, "segment": self.segment_length(resolution), "skipped": True}
+            self.save(test=plan)
+            return plan
         count = min(self.s.test_frames, self.frames)
         spots = [0.25, 0.65][:len(self.gpus)] if self.frames >= 4 * count else [0.0]
         for resolution in self.resolutions():
@@ -1010,12 +1019,26 @@ def batch(videos, s, monitor, gpus, summary, write) -> None:
         row = {"video": path.name, "status": "", "output": "", "note": ""}
         summary["videos"].append(row)
         try:
+            info = probe(path)
+            if s.skip_larger and min(info["width"], info["height"]) >= s.target_short_side:
+                row.update(status="skipped", note=f"already {info['width']}x{info['height']}")
+                Log.say("  Skipped,", row["note"])
+                continue
             job = VideoJob(path, s, monitor, gpus)
             if job.finished:
                 row.update(status="done", output=job.finished.name, note="finished in an earlier run")
                 continue
             job.prepare()
+            if s.upscale_only and job.short >= s.target_short_side:
+                row.update(status="skipped", note=f"already {job.width}x{job.height}")
+                Log.say("  Skipped,", row["note"])
+                continue
             test = job.test()
+            if test.get("skipped"):
+                Log.say(f"  Going straight to the full video at {test['resolution']}p")
+                row.update(status="tested", test=test)
+                ready.append((0, job, row))
+                continue
             eta = f"about {hms(test['estimated_wall_seconds'])} on {len(gpus)} GPU(s)"
             Log.say(f"  Fits at {test['resolution']}p, {test['seconds_per_frame_one_gpu']} s/frame per GPU, {eta}")
             row.update(status="tested", test=test, note=eta)

@@ -2,6 +2,7 @@
 
 python build_notebook.py          short test only
 python build_notebook.py --full   test, then the full videos
+python build_notebook.py --direct no test, full videos, only those smaller than the target size
 
 Both also build seedvr2_quality_check.ipynb, which compares models and precisions on a few frames.
 """
@@ -11,7 +12,8 @@ import nbformat as nbf
 
 ROOT = Path(__file__).parent
 OUT = ROOT / "seedvr2_kaggle_enhancer.ipynb"
-FULL = "--full" in sys.argv
+DIRECT = "--direct" in sys.argv
+FULL = DIRECT or "--full" in sys.argv
 
 nb = nbf.v4.new_notebook(metadata={
     "kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"},
@@ -34,7 +36,10 @@ Enhances every MP4 in one shared Google Drive folder. Run it with **Save Version
 code(f"""
 DRIVE_FOLDER_ID = "10CXF-GFV16_7zDQ9CigC4_qDdYWGlFUG"  # "vinit videos"
 RUN_FULL = {FULL}
-TARGET_SHORT_SIDE = 1080       # larger videos keep their own size
+SKIP_TEST = {DIRECT}            # go straight to the full videos
+UPSCALE_ONLY = {DIRECT}         # leave out videos that already have the target size
+TARGET_SHORT_SIDE = 1080
+SKIP_LARGER = True             # leave out videos that are already 1080p or more
 SESSION_HOURS = 11.0           # stops cleanly before Kaggle's 12 h limit
 MAX_GPU_HOURS_PER_VIDEO = 24   # longer estimates are listed, not started
 """)
@@ -46,7 +51,7 @@ sys.path.insert(0, "/kaggle/working")
 import kaggle_enhancer as enhancer
 
 summary = enhancer.main(enhancer.Settings(
-    drive_folder_id=DRIVE_FOLDER_ID, run_full=RUN_FULL, target_short_side=TARGET_SHORT_SIDE,
+    drive_folder_id=DRIVE_FOLDER_ID, run_full=RUN_FULL, skip_test=SKIP_TEST, upscale_only=UPSCALE_ONLY, target_short_side=TARGET_SHORT_SIDE, skip_larger=SKIP_LARGER,
     session_hours=SESSION_HOURS, max_gpu_hours_per_video=MAX_GPU_HOURS_PER_VIDEO))
 """)
 code("""

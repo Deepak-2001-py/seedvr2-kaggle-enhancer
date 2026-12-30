@@ -174,9 +174,20 @@ def test_segments_are_whole_batches(env, monkeypatch):
 
 
 def test_small_videos_come_first(env):
-    src, s, tmp = env; make(src / "big.mp4", 10, size="640x360"); make(src / "small.mp4", 60)
+    src, s, tmp = env; make(src / "big.mp4", 10, size="640x360"); make(src / "small.mp4", 60); s.skip_larger = False
     assert go(s)[1]["status"] == "done"; log = (Path(s.work) / "logs/run.log").read_text()
     assert log.index("Enhancing small.mp4") < log.index("Enhancing big.mp4")
+
+
+def test_large_videos_are_skipped(env):
+    src, s, tmp = env; make(src / "big.mp4", 10, size="640x360"); make(src / "small.mp4", 20)
+    v, r = go(s); assert r["status"] == "done" and v["big.mp4"]["status"] == "skipped" and v["small.mp4"]["status"] == "done"
+
+
+def test_direct_run_skips_test_and_large_videos(env):
+    src, s, tmp = env; make(src / "big.mp4", 10, size="640x360"); make(src / "small.mp4", 60); s.skip_test = s.upscale_only = True
+    v, r = go(s); assert r["status"] == "done" and v["big.mp4"]["status"] == "skipped" and v["small.mp4"]["report"]["frames"] == 60
+    assert v["small.mp4"]["report"]["audio"] == "bit-identical" and not (Path(s.work) / "enhanced/tests").exists() and len(calls(tmp)) == 4
 
 
 def test_diagnose():
