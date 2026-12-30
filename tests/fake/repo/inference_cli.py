@@ -12,7 +12,10 @@ a = p.parse_args()
 with open(os.environ["FAKE_LOG"], "a") as f: f.write(json.dumps({**vars(a), 'gpu': os.environ.get('CUDA_VISIBLE_DEVICES')}) + "\n")
 import time; time.sleep(float(os.environ.get("FAKE_SLEEP", 0.3)))
 once = os.environ.get("FAKE_FAULT_ONCE")
-if once and not os.path.exists(once): open(once, "w").close(); print("RuntimeError: CUDA error: unspecified launch failure"); sys.exit(1)
+if once:
+    try: os.close(os.open(once, os.O_CREAT | os.O_EXCL))  # atomic: only one of the two GPUs faults
+    except FileExistsError: pass
+    else: print("RuntimeError: CUDA error: unspecified launch failure"); sys.exit(1)
 if a.vae_decode_tile_size > int(os.environ.get("FAKE_MAX_TILE", 9999)) or a.resolution > int(os.environ.get("FAKE_MAX_RES", 9999)):
     print("Error during processing: CUDA out of memory. Tried to allocate 2.00 GiB"); sys.exit(1)
 if (a.chunk_size or a.load_cap) > int(os.environ.get("FAKE_MAX_CHUNK", 9999)): os.kill(os.getpid(), 9)
