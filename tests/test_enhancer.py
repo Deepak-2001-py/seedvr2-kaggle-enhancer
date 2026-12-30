@@ -126,8 +126,25 @@ def test_no_gpu_still_writes_summary(env, monkeypatch):
     assert E.main(s)["status"] == "failed" and "T4 x2" in json.loads((Path(s.work) / "run_summary.json").read_text())["error"]
 
 
-def test_real_patch(tmp_path):
-    f = tmp_path / "x.py"; f.write_text("import os, torch\n" + E.DTYPE_LINE + "\n"); compile(E.DTYPE_PATCH, "x", "exec")
+def test_patches_fit_the_pinned_seedvr2(tmp_path):
+    """Set SEEDVR2_SRC to a checkout of the pinned commit."""
+    src = os.environ.get("SEEDVR2_SRC")
+    if not src: pytest.skip("SEEDVR2_SRC not set")
+    repo = tmp_path / "repo"; shutil.copytree(Path(src) / "src", repo / "src"); E.patch(repo); E.patch(repo)
+    assert "DIT_DTYPE" in (repo / "src/core/generation_phases.py").read_text()
+    (repo / ".enhancer_patched").unlink()
+    with pytest.raises(E.EnhancerError): E.patch(repo)
+
+
+def test_rmsnorm_overflow_is_fixed(tmp_path):
+    torch, src = pytest.importorskip("torch"), os.environ.get("SEEDVR2_SRC")
+    if not src: pytest.skip("SEEDVR2_SRC not set")
+    x = torch.full((1, 8), 3000.0, dtype=torch.float16)
+    def norm(text):
+        ns = {}; exec(compile(text, "n", "exec"), ns); return ns["CustomRMSNorm"](8, 1e-6, False)(x)
+    text = (Path(src) / "src/models/dit_7b/normalization.py").read_text()
+    _, old, new = next(p for p in E.PATCHES if "normalization" in p[0])
+    assert norm(text).abs().max() == 0 and torch.allclose(norm(text.replace(old, new)), torch.ones_like(x))
 
 
 def test_diagnose():
@@ -141,8 +158,9 @@ def test_quality_check(env, monkeypatch):
     monkeypatch.setattr(E, "retry", lambda what, fn, **k: None)
     r = Q.main(s, "a.mp4", resolution=720); assert r["status"] == "done", r
     rows = {x["name"]: x for x in r["trials"]}; assert len(rows) == len(Q.TRIALS) and all(x["exit"] == 0 for x in rows.values())
-    assert rows["q4_bf16"]["psnr_vs_source"] > 35 > 25 > rows["q4_fp16"]["psnr_vs_source"]
-    used = {(c["dit_model"], c["batch_size"]) for c in calls(tmp)}; assert (Q.FP8, 17) in used and (Q.FP16, 5) in used
+    good, bad = rows["all_bf16"], rows["dit32"]  # the fake breaks every float16 VAE
+    assert good["psnr_vs_source"] > 35 > 25 > bad["psnr_vs_source"] and good["frame_offset"] == 0
+    assert good["psnr_vs_reference"] > 60 > 25 > bad["psnr_vs_reference"]
     assert (Path(s.work) / "quality/sheet.png").exists()
 
 

@@ -17,30 +17,29 @@ from pathlib import Path
 
 import kaggle_enhancer as E
 
-Q4 = "seedvr2_ema_7b-Q4_K_M.gguf"
-FP8 = "seedvr2_ema_7b_fp8_e4m3fn_mixed_block35_fp16.safetensors"
-FP16 = "seedvr2_ema_7b_fp16.safetensors"
+Q4 = E.DIT
 
 
 @dataclass(frozen=True)
 class Trial:
     name: str
-    model: str
-    dtype: str
+    vae: str                # precision of the VAE
+    dit: str                # precision of the transformer
     frames: int = 5
     batch: int = 5
     blocks: int = 16
     tile: int = 512
+    model: str = Q4
     alone: bool = False
 
 
-TRIALS = [Trial("q4_fp16", Q4, "float16"),
-          Trial("fp8_fp16", FP8, "float16"),
-          Trial("q4_bf16", Q4, "bfloat16"),
-          Trial("fp8_bf16", FP8, "bfloat16"),
-          Trial("fp8_fp16_batch17_tile1024", FP8, "float16", frames=17, batch=17, tile=1024),
-          Trial("q4_fp16_batch17_tile768", Q4, "float16", frames=17, batch=17, blocks=0, tile=768),
-          Trial("full16_fp16", FP16, "float16", blocks=36, alone=True)]
+REFERENCE = "all_bf16"  # what SeedVR2 uses on newer GPUs, only emulated and slow on a T4
+TRIALS = [Trial(REFERENCE, "bfloat16", "bfloat16"),
+          Trial("dit32", "float16", "float32"),
+          Trial("dit16", "float16", "float16"),
+          Trial("dit32_batch17", "float16", "float32", frames=33, batch=17),
+          Trial("dit16_batch17", "float16", "float16", frames=33, batch=17),
+          Trial("dit32_batch17_tile768", "float16", "float32", frames=33, batch=17, tile=768)]
 
 
 def gray(path: Path, index: int, width: int, height: int):
@@ -51,17 +50,26 @@ def gray(path: Path, index: int, width: int, height: int):
     return np.frombuffer(raw, np.uint8).reshape(height, width).astype(np.float32)
 
 
-def scores(plain: Path, out: Path, start: int, index: int, width: int, height: int) -> dict:
-    """Compare at the source's own size, where a faithful result must still match the source."""
+def psnr(a, b) -> float:
     import numpy as np
-    a, b = gray(plain, start + index, width, height), gray(out, index, width, height)
+    return round(float(10 * np.log10(255 ** 2 / max(np.mean((a - b) ** 2), 1e-6))), 2)
 
-    def detail(x):
-        return x[1:-1, 1:-1] - (x[:-2, 1:-1] + x[2:, 1:-1] + x[1:-1, :-2] + x[1:-1, 2:]) / 4
-    da, db = detail(a), detail(b)
-    return {"psnr_vs_source": round(float(10 * np.log10(255 ** 2 / max(np.mean((a - b) ** 2), 1e-6))), 2),
-            "detail_match": round(float(np.corrcoef(da.ravel(), db.ravel())[0, 1]), 3),
-            "detail_amount": round(float(db.std() / max(da.std(), 1e-6)), 2)}
+
+def scores(plain: Path, out: Path, start: int, index: int, width: int, height: int) -> dict:
+    """Compare with the source at the source's own size. A frame offset other than 0 is a bug."""
+    b = gray(out, index, width, height)
+    by_offset = {k: psnr(gray(plain, start + index + k, width, height), b) for k in (-2, -1, 0, 1, 2)}
+    return {"psnr_vs_source": by_offset[0], "frame_offset": max(by_offset, key=by_offset.get), "by_offset": by_offset}
+
+
+def against_reference(folder: Path, rows: list[dict]) -> None:
+    """How close each trial is to the bfloat16 picture, in the same frame."""
+    import cv2
+    ref = cv2.imread(str(folder / f"{REFERENCE}.png"))
+    for row in rows:
+        image = cv2.imread(str(folder / f"{row['name']}.png"))
+        if ref is not None and image is not None and image.shape == ref.shape:
+            row["psnr_vs_reference"] = psnr(image.astype("float32"), ref.astype("float32"))
 
 
 def phases(log: str) -> dict:
@@ -101,7 +109,7 @@ def main(s: E.Settings, video: str, position: float = 0.25, resolution: int = 10
         with E.Monitor(E.Log.root / "gpu_monitor.csv", interval=2) as monitor:
             job = E.VideoJob(source, s, monitor, gpus)
             job.prepare()
-            start = int((job.frames - 17) * position)
+            start = int((job.frames - 17) * position)  # the same place as the short test
             middle = 2  # the same source frame in every trial
             E.run(["ffmpeg", "-y", "-v", "error", "-i", job.plain, "-vf",
                    f"select=eq(n\\,{start + middle}),scale=-2:{resolution}:flags=lanczos", "-frames:v", "1", out_dir / "source.png"])
@@ -109,7 +117,7 @@ def main(s: E.Settings, video: str, position: float = 0.25, resolution: int = 10
             def trial(t: Trial, gpu: int) -> None:
                 clip = E.Clip(job.local / f"{t.name}.mp4", start, t.frames, label=t.name)
                 own = copy.copy(job)  # attempt() reads the precision from the job's state
-                own.state = {"dtype": t.dtype}
+                own.state = {"dtype": t.vae, "dit_dtype": t.dit}
                 level = E.Level(t.batch, 0 if t.frames <= t.batch else 1, t.blocks, t.blocks == 36, t.tile, 0)
                 cmd = own.command(clip, resolution, level, 0, clip.path)
                 cmd[cmd.index("--dit_model") + 1] = t.model
@@ -149,7 +157,12 @@ def main(s: E.Settings, video: str, position: float = 0.25, resolution: int = 10
                 th.join()
             for t in (t for t in trials if t.alone):
                 trial(t, gpus[0])
+        against_reference(out_dir, report["trials"])
         sheet(out_dir, [t.name for t in trials])
+        for row in report["trials"]:
+            E.Log.say(row["name"], "| vs reference", row.get("psnr_vs_reference"), "| seconds per new frame",
+                      round(sum(row.get(p, 0) for p in ("VAE encoding", "DiT upscaling", "VAE decoding", "Post-processing"))
+                            / max(1, row["frames"] - 1), 2), "| peak GB", row["peak_vram_gb"])
         report["status"] = "done"
     except Exception as err:
         E.Log.error("run", "stop", str(err))

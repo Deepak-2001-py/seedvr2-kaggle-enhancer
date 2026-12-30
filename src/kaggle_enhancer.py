@@ -220,13 +220,92 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-DTYPE_LINE = "COMPUTE_DTYPE = torch.bfloat16 if BFLOAT16_SUPPORTED else torch.float16"
-DTYPE_PATCH = DTYPE_LINE + """
-# T4 only emulates bfloat16, 7 to 26 times slower than float16 (measured on a Colab T4).
+# T4 has no native bfloat16, and SeedVR2's transformer overflows in float16: every 7B model, even the
+# unquantized one, then loses texture and shows seams. So on such GPUs the transformer runs in
+# float32 and only the VAE, which takes most of the time, runs in float16.
+# Each entry is (file, text that must occur exactly once, replacement).
+PATCHES = [
+    ("src/optimization/compatibility.py",
+     "COMPUTE_DTYPE = torch.bfloat16 if BFLOAT16_SUPPORTED else torch.float16",
+     """COMPUTE_DTYPE = torch.bfloat16 if BFLOAT16_SUPPORTED else torch.float16
+DIT_DTYPE = COMPUTE_DTYPE
 if torch.cuda.is_available() and not torch.cuda.is_bf16_supported(including_emulation=False):
-    COMPUTE_DTYPE = torch.float16
+    COMPUTE_DTYPE, DIT_DTYPE = torch.float16, torch.float32
 if os.environ.get("SEEDVR2_DTYPE"):
-    COMPUTE_DTYPE = getattr(torch, os.environ["SEEDVR2_DTYPE"])"""
+    COMPUTE_DTYPE = getattr(torch, os.environ["SEEDVR2_DTYPE"])
+if os.environ.get("SEEDVR2_DIT_DTYPE"):
+    DIT_DTYPE = getattr(torch, os.environ["SEEDVR2_DIT_DTYPE"])
+
+
+def match_dit_precision(model, dtype):
+    \"\"\"Give the small unquantized weights the transformer's precision. GGUF layers adapt by themselves.\"\"\"
+    for param in model.parameters():
+        if not hasattr(param, "tensor_type") and param.is_floating_point() and param.dtype != dtype:
+            param.data = param.data.to(dtype)"""),
+    ("src/core/generation_phases.py",
+     """    debug.start_timer("phase2_upscaling")
+""",
+     """    debug.start_timer("phase2_upscaling")
+    from ..optimization.compatibility import DIT_DTYPE, match_dit_precision
+    vae_compute_dtype, ctx['compute_dtype'] = ctx['compute_dtype'], DIT_DTYPE
+    ctx['text_embeds'] = None  # load them again in the transformer's precision
+    debug.log(f"Transformer in {DIT_DTYPE}, VAE in {vae_compute_dtype}", category="precision", force=True)
+"""),
+    ("src/core/generation_phases.py",
+     """        # Initialize precision after DiT is materialized with actual weights
+        ensure_precision_initialized(ctx, runner, debug)
+""",
+     """        # Initialize precision after DiT is materialized with actual weights
+        match_dit_precision(runner.dit, DIT_DTYPE)
+        ensure_precision_initialized(ctx, runner, debug)
+"""),
+    ("src/core/generation_phases.py",
+     """        # Log BlockSwap summary if it was used
+""",
+     """        ctx['compute_dtype'] = vae_compute_dtype
+        # Log BlockSwap summary if it was used
+"""),
+    ("src/core/model_configuration.py",
+     """            compute_dtype = getattr(runner, '_compute_dtype', torch.bfloat16)
+            model = CompatibleDiT(""",
+     """            from ..optimization.compatibility import DIT_DTYPE as compute_dtype
+            model = CompatibleDiT("""),
+    ("src/core/model_configuration.py",
+     """            compute_dtype = getattr(runner, '_compute_dtype', torch.bfloat16)            
+""",
+     """            from ..optimization.compatibility import DIT_DTYPE as compute_dtype
+"""),
+    ("src/models/dit_7b/normalization.py",
+     """        variance = input.pow(2).mean(dim=dims, keepdim=True)
+        rms = torch.sqrt(variance + self.eps)
+        
+        # Normalize
+        normalized = input / rms
+""",
+     """        wide = input.float()  # the square of anything above 256 does not fit in float16
+        variance = wide.pow(2).mean(dim=dims, keepdim=True)
+        rms = torch.sqrt(variance + self.eps)
+        
+        # Normalize
+        normalized = (wide / rms).to(input.dtype)
+"""),
+]
+
+
+def patch(repo: Path) -> None:
+    """Apply every patch or none, so a half-patched copy is never used."""
+    done, files = repo / ".enhancer_patched", {}
+    if done.exists():
+        return
+    for name, old, new in PATCHES:
+        text = files.get(name) or (repo / name).read_text()
+        if text.count(old) != 1:
+            raise EnhancerError(f"SeedVR2's {name} has changed, so its precision cannot be fixed. Use the pinned commit.")
+        files[name] = text.replace(old, new)
+    for name, text in files.items():
+        compile(text, name, "exec")
+        (repo / name).write_text(text)
+    done.write_text(SEEDVR2_COMMIT)
 
 
 def install(s: Settings) -> None:
@@ -239,12 +318,7 @@ def install(s: Settings) -> None:
             run(["git", "-C", repo, "fetch", "-q", "--depth", "1", SEEDVR2_URL, SEEDVR2_COMMIT])
             run(["git", "-C", repo, "checkout", "-q", "-f", "FETCH_HEAD"])
         retry("SeedVR2 code download", clone)
-    path = repo / "src/optimization/compatibility.py"
-    text = path.read_text()
-    if DTYPE_PATCH not in text:
-        if text.count(DTYPE_LINE) != 1:
-            raise EnhancerError("SeedVR2's precision setting has moved. Use the pinned commit.")
-        path.write_text(text.replace(DTYPE_LINE, DTYPE_PATCH))
+    patch(repo)
     # Kaggle's own torch, numpy and OpenCV are kept: replacing them can break CUDA.
     retry("package install", lambda: run([sys.executable, "-m", "pip", "install", "-q", *PACKAGES]))
 
@@ -496,7 +570,8 @@ class VideoJob:
 
     def attempt(self, cmd: list[str], gpu: int, label: str, limit: float) -> tuple[int, str]:
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
-                   PYTHONUNBUFFERED="1", SEEDVR2_DTYPE=self.state.get("dtype", ""))
+                   PYTHONUNBUFFERED="1", SEEDVR2_DTYPE=self.state.get("dtype", ""),
+                   SEEDVR2_DIT_DTYPE=self.state.get("dit_dtype", ""))
         # If system RAM runs out, Linux should stop this process and not the notebook.
         cmd = ["sh", "-c", 'echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"', "sh", *cmd]
         began, tail, killed = time.time(), [], []
