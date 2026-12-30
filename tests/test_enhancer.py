@@ -5,6 +5,7 @@ import numpy as np, pytest
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent / "src"))
 import kaggle_enhancer as E
+import quality_check as Q
 
 
 def ff(*a): subprocess.run(["ffmpeg", "-y", "-v", "error", *map(str, a)], check=True)
@@ -133,3 +134,20 @@ def test_diagnose():
     assert E.diagnose(1, "torch.OutOfMemoryError: CUDA out of memory")[0] == "cuda_oom"
     assert E.diagnose(1, "ModuleNotFoundError: No module named 'gguf.x'") == ("missing_module", "gguf.x")
     assert E.diagnose(-9, "")[0] == "ram_full" and E.diagnose(1, "zzz")[0] == "unknown"
+
+
+def test_quality_check(env, monkeypatch):
+    src, s, tmp = env; make(src / "a.mp4", 60, size="640x360"); monkeypatch.setenv("FAKE_BAD_FP16", "1")
+    monkeypatch.setattr(E, "retry", lambda what, fn, **k: None)
+    r = Q.main(s, "a.mp4", resolution=720); assert r["status"] == "done", r
+    rows = {x["name"]: x for x in r["trials"]}; assert len(rows) == len(Q.TRIALS) and all(x["exit"] == 0 for x in rows.values())
+    assert rows["q4_bf16"]["psnr_vs_source"] > 35 > 25 > rows["q4_fp16"]["psnr_vs_source"]
+    used = {(c["dit_model"], c["batch_size"]) for c in calls(tmp)}; assert (Q.FP8, 17) in used and (Q.FP16, 5) in used
+    assert (Path(s.work) / "quality/sheet.png").exists()
+
+
+def test_phase_times():
+    log = """[23:59:50.000]  ━━━━━━━━ Phase 1: VAE encoding ━━━━━━━━
+[00:00:05.000]  ━━━━━━━━ Phase 2: DiT upscaling ━━━━━━━━
+[00:00:35.500] ✅ All upscaling processes completed successfully in 60s"""
+    assert Q.phases(log) == {"VAE encoding": 15.0, "DiT upscaling": 30.5}

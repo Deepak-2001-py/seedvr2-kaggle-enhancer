@@ -2,6 +2,8 @@
 
 python build_notebook.py          short test only
 python build_notebook.py --full   test, then the full videos
+
+Both also build seedvr2_quality_check.ipynb, which compares models and precisions on a few frames.
 """
 import sys
 from pathlib import Path
@@ -76,3 +78,33 @@ for i, cell in enumerate(nb.cells):
 nbf.validate(nb)
 nbf.write(nb, OUT)
 print("Wrote", OUT.name, "| RUN_FULL =", FULL)
+
+
+# ---------------------------------------------------------------- model and precision comparison
+CHECK = ROOT / "seedvr2_quality_check.ipynb"
+qc = nbf.v4.new_notebook(metadata=nb.metadata)
+add = lambda text: qc.cells.append(nbf.v4.new_code_cell(text.strip()))
+qc.cells.append(nbf.v4.new_markdown_cell("""# SeedVR2 7B quality check on Kaggle T4 x2
+
+Runs the same few frames through several models and precisions and shows them side by side. Use **GPU T4 x2** with internet on."""))
+for name in ("kaggle_enhancer", "quality_check"):
+    add(f"%%writefile /kaggle/working/{name}.py\n" + (ROOT / f"src/{name}.py").read_text())
+add("""
+import sys
+sys.path.insert(0, "/kaggle/working")
+import kaggle_enhancer as enhancer, quality_check
+report = quality_check.main(enhancer.Settings(drive_folder_id="10CXF-GFV16_7zDQ9CigC4_qDdYWGlFUG"), video="VID-20261219-WA0001.mp4")
+""")
+add("""
+import pandas as pd
+from pathlib import Path
+from IPython.display import Image, display
+display(pd.DataFrame(report["trials"]).drop(columns=["model", "alone"], errors="ignore"))
+if Path("/kaggle/working/quality/sheet.png").exists():
+    display(Image(filename="/kaggle/working/quality/sheet.png"))
+""")
+for i, cell in enumerate(qc.cells):
+    cell["id"] = f"check-{i}"
+nbf.validate(qc)
+nbf.write(qc, CHECK)
+print("Wrote", CHECK.name)
