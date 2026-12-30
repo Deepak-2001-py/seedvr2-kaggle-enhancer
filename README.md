@@ -4,7 +4,7 @@ Enhances every MP4 in a shared Google Drive folder with SeedVR2 7B (Q4_K_M GGUF)
 
 ## Use it
 - **With Claude Code:** open this repo, run `/mcp` once to sign in to Kaggle, then `/enhance test` and later `/enhance full`.
-- **By hand:** in Kaggle, File > Import Notebook > GitHub, choose `seedvr2_kaggle_enhancer.ipynb`, set the accelerator to GPU T4 x2,
+- **By hand:** in Kaggle, File > Import Notebook > GitHub, choose `seedvr2_kaggle_enhancer.ipynb`, set the accelerator to GPU T4 x2 (the import resets it to None),
   turn internet on, and choose Save Version > Save & Run All.
 
 The Drive folder must be shared as "Anyone with the link: Viewer". Kaggle has no write access to Drive.
@@ -12,6 +12,12 @@ The Drive folder must be shared as "Anyone with the link: Viewer". Kaggle has no
 ## Two GPUs
 SeedVR2 supports several GPUs by dividing the frames. Each GPU loads its own full model, so 2 x 16 GB does not act as 32 GB, and
 every job must fit on one card. Here each GPU runs a separate SeedVR2 process and takes the next segment from a shared queue.
+
+## Precision on a T4
+A T4 has no native bfloat16, and SeedVR2's transformer overflows in float16: the picture turns black, or loses texture and shows
+seams, with every 7B model. So the transformer keeps its values in float32 and only multiplies in float16, after scaling each token to
+a safe size. That gives the same picture about three times faster than plain float32. The VAE runs in float16.
+`seedvr2_quality_check.ipynb` compares such settings side by side on a few frames. Use it before changing the model, precision or batch size.
 
 ## Output, in `/kaggle/working`
 | Path | Contents |
@@ -28,7 +34,7 @@ every job must fit on one card. Here each GPU runs a separate SeedVR2 process an
 |---|---|
 | CUDA out of memory | Smaller batches, more blocks on the CPU, smaller tiles, then a lower resolution (never below the source) |
 | System RAM full | Smaller chunks |
-| Corrupted frames in float16 | Runs the segment again in bfloat16 |
+| Black or scrambled frames | Runs the segment again with the VAE in bfloat16 |
 | GPU fault or hung process | One retry |
 | Missing package, damaged checkpoint | Installs or downloads it again |
 | Session almost over | Saves and stops cleanly |

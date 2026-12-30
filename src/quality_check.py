@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import copy
 import json
-import re
 import subprocess
 import sys
 import threading
@@ -73,18 +72,6 @@ def against_reference(folder: Path, rows: list[dict]) -> None:
             row["psnr_vs_reference"] = psnr(image.astype("float32"), ref.astype("float32"))
 
 
-def phases(log: str) -> dict:
-    """Seconds per phase from SeedVR2's own time stamps."""
-    marks = [(int(h) * 3600 + int(m) * 60 + float(s), name) for h, m, s, name in
-             re.findall(r"\[(\d\d):(\d\d):(\d\d\.\d+)\][^\n]*Phase \d: ([\w -]+?) ━", log)]
-    ends = re.findall(r"\[(\d\d):(\d\d):(\d\d\.\d+)\][^\n]*processes completed", log)
-    if not marks or not ends:
-        return {}
-    h, m, s = ends[-1]
-    marks.append((int(h) * 3600 + int(m) * 60 + float(s), ""))
-    return {name: round((t2 - t1) % 86400, 1) for (t1, name), (t2, _) in zip(marks, marks[1:])}
-
-
 def main(s: E.Settings, video: str, position: float = 0.25, resolution: int = 1080, trials=TRIALS, limit: float = 2700) -> dict:
     """Never raises, so the output is always saved."""
     out_dir = Path(s.work) / "quality"
@@ -128,7 +115,7 @@ def main(s: E.Settings, video: str, position: float = 0.25, resolution: int = 10
                 row = {**asdict(t), "gpu": gpu, "exit": code, "seconds": round(time.time() - began),
                        "peak_vram_gb": monitor.peak[gpu]}
                 if code == 0 and clip.path.exists():
-                    row.update(phases(tail), **scores(job.plain, clip.path, start, middle, job.width, job.height))
+                    row.update(E.phases(tail), **scores(job.plain, clip.path, start, middle, job.width, job.height))
                     E.run(["ffmpeg", "-y", "-v", "error", "-i", clip.path, "-vf", f"select=eq(n\\,{middle})",
                            "-frames:v", "1", out_dir / f"{t.name}.png"])
                 else:

@@ -90,11 +90,13 @@ class Level:
     lap: int = 64
 
 
-LEVELS = [Level(9, 2, 0, False, 1024, 22.0),
-          Level(5, 1, 16, False, 512, 13.5),  # T4 starts here: 5.5 GB peak at 1080p on Colab
-          Level(5, 1, 28, True, 384, 10.0),
-          Level(5, 1, 36, True, 320, 7.0),
-          Level(1, 0, 36, True, 256, 0.0)]
+# Batches of 17 frames keep real texture and smooth motion. Batches of 5 smear fine detail, so they are a last resort.
+LEVELS = [Level(17, 1, 0, False, 1024, 22.0),
+          Level(17, 1, 16, False, 768, 13.5),  # T4 starts here
+          Level(17, 1, 28, True, 512, 10.0, 128),
+          Level(9, 1, 28, True, 512, 8.0, 128),
+          Level(5, 1, 36, True, 384, 6.0),
+          Level(5, 1, 36, True, 256, 0.0)]
 
 
 # ------------------------------------------------------------------------------ logging
@@ -523,6 +525,18 @@ def diagnose(code: int, tail: str) -> tuple[str, str]:
 
 
 # --------------------------------------------------------------------------- one video
+def phases(log: str) -> dict:
+    """Seconds per phase from SeedVR2's own time stamps."""
+    marks = [(int(h) * 3600 + int(m) * 60 + float(s), name) for h, m, s, name in
+             re.findall(r"\[(\d\d):(\d\d):(\d\d\.\d+)\][^\n]*Phase \d: ([\w -]+?) ━", log)]
+    ends = re.findall(r"\[(\d\d):(\d\d):(\d\d\.\d+)\][^\n]*processes completed", log)
+    if not marks or not ends:
+        return {}
+    h, m, s = ends[-1]
+    marks.append((int(h) * 3600 + int(m) * 60 + float(s), ""))
+    return {name: round((t2 - t1) % 86400, 1) for (t1, name), (t2, _) in zip(marks, marks[1:])}
+
+
 @dataclass
 class Clip:
     path: Path
@@ -552,6 +566,7 @@ class VideoJob:
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.repaired: set[str] = set()
+        self.working: dict[str, float] = {}  # seconds per clip without starting up and loading the model
         path = self.state_dir / "state.json"
         self.state = json.loads(path.read_text()) if path.exists() else {}
 
@@ -597,10 +612,13 @@ class VideoJob:
         return [top] + [r for r in (1440, 1080, 900, 720) if self.short <= r < top]
 
     def segment_length(self, resolution: int) -> int:
-        """Frames per segment, sized so that all GPU processes together fit in system RAM."""
+        """New frames per segment: as many as fit in system RAM, in whole batches so that none is padded."""
         share = (ram_gb()[1] - 3) / len(self.gpus)
         pixels = self.width * self.height * max(1.0, resolution / self.short) ** 2
-        return max(17, min(97, int(2.4e9 * min(1.0, share / 11) / (pixels * 24))))
+        most = max(17, min(97, int(3.2e9 * min(1.0, share / 11) / (pixels * 24))))
+        lv, context = LEVELS[self.state.get("level", 0)], self.s.context_frames
+        step = lv.batch - lv.overlap
+        return max(1, (most + context - 1) // step) * step + 1 - context
 
     # -- one clip on one GPU --------------------------------------------------------
     def command(self, clip: Clip, resolution: int, lv: Level, chunk: int, out: Path) -> list[str]:
@@ -673,6 +691,7 @@ class VideoJob:
                     raise EnhancerError(f"Expected {clip.count} frames but got {got}")
                 if self.looks_right(out, clip):
                     self.save(level=level_no)
+                    self.working[clip.label] = sum(phases(tail).values())
                     return time.time() - began
                 if dtype == "bfloat16":
                     raise EnhancerError("The enhanced frames do not match the source, even in bfloat16")
@@ -696,10 +715,11 @@ class VideoJob:
                 self.save(level=max(level_no + 1, self.state.get("level", 0)))
             elif kind == "ram_full":
                 smaller = (chunk or clip.count) // 2
-                if smaller <= lv.batch:
+                fits = next((i for i in range(level_no, len(LEVELS)) if LEVELS[i].batch < smaller), None)
+                if fits is None:
                     raise OutOfMemory("System RAM ran out even with very small chunks")
-                Log.error(kind, f"retry in chunks of {smaller} frames", tail, **where)
-                self.save(chunk=min(smaller, self.state.get("chunk") or smaller))
+                Log.error(kind, f"retry in chunks of {smaller} frames, batch {LEVELS[fits].batch}", tail, **where)
+                self.save(chunk=min(smaller, self.state.get("chunk") or smaller), level=max(fits, self.state.get("level", 0)))
             elif kind in ("missing_module", "bad_checkpoint", "gpu_fault", "stalled") and once not in self.repaired:
                 self.repaired.add(once)
                 if kind == "missing_module":
@@ -813,9 +833,11 @@ class VideoJob:
         cmp, still = self.local / "test_compare.mp4", self.local / "test_detail.png"
         self.compare(clip.path, clip.start, count, cmp)
         self.detail(clip.path, clip.start + count // 2, count // 2, still)
-        one = max(t[2] for t in result["timing"]) / count
+        slowest = max(t[2] for t in result["timing"])
+        work = max((w for w in self.working.values() if w), default=slowest)
+        one, loading = work / count, max(0.0, slowest - work)
         segment = self.segment_length(resolution)
-        gpu_seconds = one * self.frames * (1 + self.s.context_frames / segment)
+        gpu_seconds = one * self.frames * (1 + self.s.context_frames / segment) + loading * -(-self.frames // segment)
         report = {"resolution": resolution, "segment": segment, "seconds_per_frame_one_gpu": round(one, 2),
                   "estimated_gpu_seconds": round(gpu_seconds), "estimated_wall_seconds": round(gpu_seconds / len(self.gpus)),
                   "seconds_per_gpu": {str(g): round(sec) for g, _, sec in result["timing"]}, "wall_seconds": round(result["wall"]),
@@ -1003,7 +1025,8 @@ def batch(videos, s, monitor, gpus, summary, write) -> None:
         write()
     if not s.run_full:
         return
-    for gpu_seconds, job, row in sorted(ready, key=lambda x: x[0]):
+    # Videos that need upscaling come before those that already have the target size, and quick ones come first.
+    for gpu_seconds, job, row in sorted(ready, key=lambda x: (x[1].short >= s.target_short_side, x[0])):
         Log.say("Enhancing", job.source.name)
         try:
             if gpu_seconds > s.max_gpu_hours_per_video * 3600:

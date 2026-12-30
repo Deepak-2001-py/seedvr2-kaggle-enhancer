@@ -56,7 +56,7 @@ def test_full_run_on_two_gpus(env, monkeypatch):
     x, y = yuv(a), yuv(out(s, row)); assert len(y[0]) == 60
     for p, q in zip(x, y): assert np.abs(p - q).max() < 2.5
     c = calls(tmp); assert {k["gpu"] for k in c[:2]} == {"0", "1"} == {k["gpu"] for k in c[2:]}
-    assert c[0]["batch_size"] == 5 and c[0]["blocks_to_swap"] == 16 and c[0]["dit_offload_device"] == "cpu"
+    assert c[0]["batch_size"] == 17 and c[0]["blocks_to_swap"] == 16 and c[0]["dit_offload_device"] == "cpu"
     assert r["multi_gpu"]["vram_is_pooled"] is False and len(r["multi_gpu"]["gpus"]) == 2
     n = len(c); assert go(s)[1]["status"] == "done" and len(calls(tmp)) == n
 
@@ -67,9 +67,9 @@ def test_single_gpu(env, monkeypatch):
 
 
 def test_oom_ladder(env, monkeypatch):
-    src, s, tmp = env; make(src / "a.mp4"); monkeypatch.setenv("FAKE_MAX_TILE", "350")
+    src, s, tmp = env; make(src / "a.mp4"); monkeypatch.setenv("FAKE_MAX_TILE", "400")
     assert go(s)[1]["status"] == "done" and "cuda_oom" in errors(s)
-    assert all(c["vae_decode_tile_size"] == 320 for c in calls(tmp)[-3:])
+    assert all(c["vae_decode_tile_size"] == 384 for c in calls(tmp)[-3:])
 
 
 def test_resolution_fallback_never_below_source(env, monkeypatch):
@@ -163,6 +163,22 @@ def test_scaled_fp16_is_as_exact_as_float32():
     assert torch.equal(ns["scaled_attention"](att, big, big, v), att(big, big, v))
 
 
+def test_segments_are_whole_batches(env, monkeypatch):
+    monkeypatch.undo(); src, s, tmp = env; make(src / "a.mp4", 40)
+    monkeypatch.setattr(E, "ram_gb", lambda: (1.0, 31.3))
+    job = E.VideoJob(src / "a.mp4", s, None, [0, 1])
+    for (w, h), res, level, want in (((1024, 576), 1080, 1, 61), ((3840, 2160), 2160, 1, 13), ((3840, 2160), 2160, 4, 17)):
+        job.width, job.height, job.short = w, h, min(w, h); job.state["level"] = level
+        n = job.segment_length(res); lv = E.LEVELS[level]
+        assert n == want and (n + s.context_frames - 1) % (lv.batch - lv.overlap) == 0
+
+
+def test_small_videos_come_first(env):
+    src, s, tmp = env; make(src / "big.mp4", 10, size="640x360"); make(src / "small.mp4", 60)
+    assert go(s)[1]["status"] == "done"; log = (Path(s.work) / "logs/run.log").read_text()
+    assert log.index("Enhancing small.mp4") < log.index("Enhancing big.mp4")
+
+
 def test_diagnose():
     assert E.diagnose(1, "torch.OutOfMemoryError: CUDA out of memory")[0] == "cuda_oom"
     assert E.diagnose(1, "ModuleNotFoundError: No module named 'gguf.x'") == ("missing_module", "gguf.x")
@@ -183,4 +199,4 @@ def test_phase_times():
     log = """[23:59:50.000]  ━━━━━━━━ Phase 1: VAE encoding ━━━━━━━━
 [00:00:05.000]  ━━━━━━━━ Phase 2: DiT upscaling ━━━━━━━━
 [00:00:35.500] ✅ All upscaling processes completed successfully in 60s"""
-    assert Q.phases(log) == {"VAE encoding": 15.0, "DiT upscaling": 30.5}
+    assert E.phases(log) == {"VAE encoding": 15.0, "DiT upscaling": 30.5}
